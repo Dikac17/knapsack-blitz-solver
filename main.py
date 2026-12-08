@@ -31,6 +31,7 @@ import os
 import sys
 from bisect import bisect_right
 from heapq import nlargest
+from itertools import repeat
 
 
 def _repunit(lanes, lane_bits):
@@ -113,9 +114,9 @@ def _capacity_dp(items, cap, total_value, max_value):
     lanes = cap + 1
     rep, full, guard = _packed_setup(lanes, lane_bits)
     dp = rep * bias
+    # Items are usable (w <= cap, v > 0) by solve_case's contract,
+    # so the hot loop needs no per-item validity check.
     for w, v in items:
-        if w > cap or not v:
-            continue  # can never be taken / never helps
         cand = ((dp << (w * lane_bits)) + rep * v) & full
         # Lane-wise max(dp, cand): the guard bit of (dp|guard)-cand
         # is set exactly in lanes where dp >= cand (no lane borrows,
@@ -147,8 +148,8 @@ def _value_dp(items, cap, total_value, max_weight):
     dp = (rep * inf) & ~((1 << lane_bits) - 1)  # lane 0: weight 0
     masks = {}
     for w, v in items:
-        if not v or v > bound or w > cap:
-            continue  # never helps / above the bound / cannot be taken
+        if v > bound:
+            continue  # above the bound (items are usable otherwise)
         cand = (dp << (v * lane_bits)) + rep * w
         # Lanes below v have no predecessor: force them to infinity
         # and drop lanes above the bound.
@@ -258,19 +259,21 @@ def _compress(items, cap):
             else:
                 bucket.sort(reverse=True)
                 del bucket[keep:]
-        out += [(w, v) for v in bucket]
+        out.extend(zip(repeat(w), bucket))
     return out
 
 
-def solve_case(items, cap, total_weight=None, total_value=None):
+def solve_case(items, cap, total_weight=None, total_value=None,
+               max_value=None, max_weight=None):
     """Exact optimum for one case; items are usable (w <= cap, v > 0).
 
-    The caller may pass the items' total weight and value when it
-    already knows them (main does, whenever no item was filtered
-    out); then only the maxima still need a pass, and not even that
-    when compression is about to shrink the item list anyway.
+    The caller may pass the items' totals and maxima when it already
+    knows them (main does, whenever no item was filtered out: its
+    separate weight/value lists let the C-level sum/max builtins do
+    that work instead of a Python pass over the item tuples here).
+    Compression, when it applies, shrinks the list first and the
+    statistics are then recomputed on the survivors.
     """
-    max_value = max_weight = None
     if total_weight is None:
         # One explicit pass beats four generator passes (sum/max
         # over w and over v) at every item count measured.
@@ -356,9 +359,19 @@ def main():
         elif len(items) == n:
             # Nothing was filtered out, so the totals computed here
             # are the items' totals; hand them over instead of
-            # letting solve_case recompute them.
-            answers.append(
-                solve_case(items, cap, total_weight, sum(values)))
+            # letting solve_case recompute them.  The maxima come
+            # from C-level max() over the lists already in hand --
+            # except on the compression shape (tiny capacity, very
+            # many items), where solve_case recomputes statistics on
+            # the compressed survivors and maxima here would be
+            # wasted work.
+            if cap <= 1024 and n > 2000:
+                answers.append(
+                    solve_case(items, cap, total_weight, sum(values)))
+            else:
+                answers.append(solve_case(
+                    items, cap, total_weight, sum(values),
+                    max(values), max(weights)))
         else:
             answers.append(solve_case(items, cap))
     text = "\n".join(map(str, answers)) + "\n"
